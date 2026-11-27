@@ -219,7 +219,8 @@ static esp_err_t full_mesh_restart(void)
 	s_mesh_recovering = true;
 	s_parent_connected = false;
 	s_telemetry_synced = false;
-	mesh_v2_link_parent_disconnected();
+	mesh_v2_node_on_mesh_disconnected();
+	keemash_mesh_log_stream_on_mesh_disconnected();
 	mesh_v2_node_set_root_mac(NULL);
 	mesh_log_stream_clear_tx_accepted();
 
@@ -261,7 +262,8 @@ static void note_transport_disconnected(uint8_t reason, bool parent_event)
 	s_telemetry_synced = false;
 	s_recovery_phase = RECOVERY_RECONNECT;
 	if (s_unhealthy_since_ms == 0) s_unhealthy_since_ms = now;
-	mesh_v2_link_parent_disconnected();
+	mesh_v2_node_on_mesh_disconnected();
+	keemash_mesh_log_stream_on_mesh_disconnected();
 	mesh_v2_node_set_root_mac(NULL);
 	mesh_log_stream_clear_tx_accepted();
 	heater_display_set_mesh_state(false, false);
@@ -459,8 +461,10 @@ static void on_parent_connected(const mesh_event_connected_t *connected)
 	memcpy(s_parent_addr.addr, connected->connected.bssid, sizeof(s_parent_addr.addr));
 	s_parent_connected = true;
 	s_telemetry_synced = false;
-	s_unhealthy_since_ms = tick_ms();
-	mesh_v2_link_parent_connected();
+	/* A parent event is not proof of root recovery: keep the first deadline. */
+	if (s_unhealthy_since_ms == 0) s_unhealthy_since_ms = tick_ms();
+	mesh_v2_node_on_mesh_connected();
+	keemash_mesh_log_stream_on_mesh_connected();
 	heater_display_set_mesh_state(true, false);
 	update_topology();
 	update_diagnostics();
@@ -482,7 +486,8 @@ static void mesh_event_handler(void *arg, esp_event_base_t base,
 	case MESH_EVENT_STOPPED:
 		s_parent_connected = false;
 		s_telemetry_synced = false;
-		mesh_v2_link_parent_disconnected();
+		mesh_v2_node_on_mesh_disconnected();
+		keemash_mesh_log_stream_on_mesh_disconnected();
 		heater_display_set_mesh_state(false, false);
 		ESP_LOGW(TAG, "mesh stopped");
 		break;
@@ -601,7 +606,12 @@ static esp_err_t initialize_mesh_runtime(void)
 		if (err != ESP_OK) return err;
 		mesh_time_sync_init();
 		s_boot_seq = esp_random();
-		err = mesh_v2_link_init(TAG, KHEATER_RELAY_ELIGIBLE);
+		err = mesh_v2_link_require();
+		if (err != ESP_OK) return err;
+		mesh_v2_node_set_relay_eligible(KHEATER_RELAY_ELIGIBLE);
+		mesh_v2_node_init(TAG);
+		mesh_v2_node_enable_capabilities(MESH_V2_CAP_TYPED_SENSOR);
+		err = mesh_log_stream_init(TAG);
 		if (err != ESP_OK) return err;
 		err = keemash_mesh_ota_receiver_start();
 		if (err != ESP_OK) return err;

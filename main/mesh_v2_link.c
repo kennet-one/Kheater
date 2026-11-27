@@ -1,8 +1,10 @@
 #include "mesh_v2_link.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_err.h"
 #include "esp_log.h"
 #include "esp_mesh.h"
 #include "esp_system.h"
@@ -11,78 +13,65 @@
 #include "freertos/task.h"
 
 #include "keemash_mesh_hooks.h"
-#include "keemash_mesh_log_stream.h"
-#include "keemash_mesh_node.h"
 #include "keemash_mesh_tx_broker.h"
 #include "legacy_proto.h"
-#include "heater_climate.h"
-#include "heater_controller.h"
 #include "mesh_log_stream.h"
 #include "mesh_time_sync.h"
+#include "heater_climate.h"
+#include "heater_controller.h"
 
 static const char *TAG = "mesh_link";
 static keemash_mesh_tx_broker_t *s_tx_broker;
-static volatile bool s_parent_connected;
-static TaskHandle_t s_reboot_task;
 
-typedef struct {
-	uint16_t delay_ms;
-	char reason[32];
-} reboot_request_t;
+static bool mac_is_zero(const uint8_t mac[6]);
+esp_err_t mesh_manual_reboot_schedule(uint16_t delay_ms, const char *reason);
 
-static bool mac_is_zero(const uint8_t mac[6])
+void mesh_v2_link_log_diagnostics(void)
 {
-	static const uint8_t zero[6] = {0};
-	return !mac || memcmp(mac, zero, sizeof(zero)) == 0;
+	keemash_mesh_tx_broker_stats_t tx = {0};
+	keemash_mesh_tx_broker_stats(s_tx_broker, &tx);
+	ESP_LOGI("mesh_tx_diag", "pending=%lu high=%lu accepted=%lu completed=%lu errors=%lu full=%lu reserved=%lu last=%ld",
+	         (unsigned long)tx.pending, (unsigned long)tx.high_watermark,
+	         (unsigned long)tx.accepted, (unsigned long)tx.completed,
+	         (unsigned long)tx.transport_errors, (unsigned long)tx.rejected_full,
+	         (unsigned long)tx.rejected_reserved, (long)tx.last_transport_err);
 }
 
 static esp_err_t raw_mesh_send(void *user, const uint8_t dst[6],
 			       const void *packet, size_t packet_len)
 {
 	(void)user;
-	if (!s_parent_connected) return ESP_ERR_INVALID_STATE;
-	mesh_addr_t destination = {0};
-	if (!mac_is_zero(dst)) memcpy(destination.addr, dst, sizeof(destination.addr));
+	if (!mesh_log_stream_transport_ready()) return ESP_ERR_INVALID_STATE;
+	mesh_addr_t dest = {0};
+	if (!mac_is_zero(dst)) memcpy(dest.addr, dst, 6);
 	mesh_data_t data = {
 		.data = (uint8_t *)packet,
 		.size = packet_len,
 		.proto = MESH_PROTO_BIN,
 		.tos = MESH_TOS_P2P,
 	};
-	return esp_mesh_send(&destination, &data, MESH_DATA_P2P, NULL, 0);
+	return esp_mesh_send(&dest, &data, MESH_DATA_P2P, NULL, 0);
 }
 
-esp_err_t mesh_v2_link_init(const char *tag, bool relay_eligible)
+esp_err_t mesh_v2_link_require(void)
 {
 	if (s_tx_broker) return ESP_OK;
-	keemash_mesh_tx_broker_config_t config = {
+	keemash_mesh_tx_broker_config_t cfg = {
 		.slots = 24,
+		.control_reserved_slots = 4,
 		.max_packet_size = 512,
 		.task_stack_words = 4096,
 		.task_priority = 7,
 		.task_name = "mesh_tx",
 		.raw_send = raw_mesh_send,
 	};
-	esp_err_t err = keemash_mesh_tx_broker_init(&s_tx_broker, &config);
-	if (err != ESP_OK) return err;
-	mesh_v2_node_set_relay_eligible(relay_eligible);
-	mesh_v2_node_init(tag);
-	mesh_v2_node_enable_capabilities(MESH_V2_CAP_TYPED_SENSOR);
-	return keemash_mesh_log_stream_init(tag);
+	return keemash_mesh_tx_broker_init(&s_tx_broker, &cfg);
 }
 
-void mesh_v2_link_parent_connected(void)
+static bool mac_is_zero(const uint8_t mac[6])
 {
-	s_parent_connected = true;
-	mesh_v2_node_on_mesh_connected();
-	keemash_mesh_log_stream_on_mesh_connected();
-}
-
-void mesh_v2_link_parent_disconnected(void)
-{
-	s_parent_connected = false;
-	mesh_v2_node_on_mesh_disconnected();
-	keemash_mesh_log_stream_on_mesh_disconnected();
+	static const uint8_t zero[6] = {0};
+	return !mac || memcmp(mac, zero, sizeof(zero)) == 0;
 }
 
 esp_err_t keemash_mesh_transport_send(const uint8_t dst[6],
@@ -100,11 +89,21 @@ void keemash_mesh_get_local_mac(uint8_t mac[6])
 
 bool keemash_mesh_node_on_control_command(const char *text)
 {
-	return legacy_handle_command(text);
+	/*
+	 * Heater commands execute exclusively through the reliable control
+	 * result hook. Returning false here is intentional: the reliable
+	 * control layer must not cache a fake success for one-way text.
+	 */
+	(void)text;
+	return false;
 }
 
 static void reboot_task(void *arg)
 {
+	typedef struct {
+		uint16_t delay_ms;
+		char reason[32];
+	} reboot_request_t;
 	reboot_request_t request = *(reboot_request_t *)arg;
 	vPortFree(arg);
 	ESP_LOGW(TAG, "manual reboot scheduled in %u ms: %s",
@@ -115,15 +114,21 @@ static void reboot_task(void *arg)
 
 esp_err_t mesh_manual_reboot_schedule(uint16_t delay_ms, const char *reason)
 {
-	if (s_reboot_task) return ESP_ERR_INVALID_STATE;
+	typedef struct {
+		uint16_t delay_ms;
+		char reason[32];
+	} reboot_request_t;
+	static TaskHandle_t reboot_task_handle;
+	if (reboot_task_handle) return ESP_ERR_INVALID_STATE;
 	reboot_request_t *request = pvPortMalloc(sizeof(*request));
 	if (!request) return ESP_ERR_NO_MEM;
 	request->delay_ms = delay_ms;
-	snprintf(request->reason, sizeof(request->reason), "%s", reason ? reason : "manual");
+	snprintf(request->reason, sizeof(request->reason), "%s",
+		 reason ? reason : "manual");
 	if (xTaskCreate(reboot_task, "manual_reboot", 2048, request, 5,
-			&s_reboot_task) != pdPASS) {
+			&reboot_task_handle) != pdPASS) {
 		vPortFree(request);
-		s_reboot_task = NULL;
+		reboot_task_handle = NULL;
 		return ESP_ERR_NO_MEM;
 	}
 	return ESP_OK;
@@ -133,35 +138,41 @@ bool keemash_mesh_node_on_control_command_result(const char *text, uint8_t *stat
 						 char *result, size_t result_size)
 {
 	if (!text) return false;
-    if (strcmp(text, "heater.relay?") == 0 || strcmp(text, "heater.relay:10") == 0 ||
-        strcmp(text, "heater.relay:30") == 0 || strcmp(text, "heater.relay:60") == 0) {
-        esp_err_t err = ESP_OK;
-        if (text[12] == ':') err = heater_controller_set_relay_interval(
-            text[13] == '1' ? 10 : text[13] == '3' ? 30 : 60);
-        if (status) *status = err == ESP_OK ? MESH_V2_CONTROL_STATUS_OK : MESH_V2_CONTROL_STATUS_FAILED;
-        if (result && result_size) {
-            if (err == ESP_OK) heater_controller_format_relay(result, result_size);
-            else snprintf(result, result_size, "%s", esp_err_to_name(err));
-        }
-        return true;
-    }
+	if (strcmp(text, "heater.relay?") == 0 || strcmp(text, "heater.relay:10") == 0 ||
+	    strcmp(text, "heater.relay:30") == 0 || strcmp(text, "heater.relay:60") == 0) {
+		esp_err_t err = ESP_OK;
+		if (text[12] == ':') err = heater_controller_set_relay_interval(
+			text[13] == '1' ? 10 : text[13] == '3' ? 30 : 60);
+		if (status) *status = err == ESP_OK ? MESH_V2_CONTROL_STATUS_OK
+			                            : MESH_V2_CONTROL_STATUS_FAILED;
+		if (result && result_size) {
+			if (err == ESP_OK) heater_controller_format_relay(result, result_size);
+			else snprintf(result, result_size, "%s", esp_err_to_name(err));
+		}
+		return true;
+	}
 	esp_err_t climate_error;
-	if (heater_climate_command(text, &climate_error) || strcmp(text, "heater.climate?") == 0) {
+	if (heater_climate_command(text, &climate_error) ||
+	    strcmp(text, "heater.climate?") == 0) {
 		if (strcmp(text, "heater.climate?") == 0) climate_error = ESP_OK;
-		if (status) *status = climate_error == ESP_OK ? MESH_V2_CONTROL_STATUS_OK : MESH_V2_CONTROL_STATUS_FAILED;
+		if (status) *status = climate_error == ESP_OK
+			          ? MESH_V2_CONTROL_STATUS_OK
+			          : MESH_V2_CONTROL_STATUS_FAILED;
 		if (result && result_size) {
 			if (climate_error == ESP_OK) heater_climate_format(result, result_size);
-			else snprintf(result, result_size, "%s", esp_err_to_name(climate_error));
+			else snprintf(result, result_size, "%s",
+				      esp_err_to_name(climate_error));
 		}
 		return true;
 	}
 	if (strcmp(text, "system.reboot") == 0) {
 		esp_err_t err = mesh_manual_reboot_schedule(1200, "reliable control");
 		if (status) *status = err == ESP_OK ? MESH_V2_CONTROL_STATUS_OK
-							 : MESH_V2_CONTROL_STATUS_FAILED;
+			                            : MESH_V2_CONTROL_STATUS_FAILED;
 		if (result && result_size > 0) {
 			snprintf(result, result_size, "%s",
-				 err == ESP_OK ? "manual reboot accepted" : "manual reboot busy");
+				 err == ESP_OK ? "manual reboot accepted"
+				               : "manual reboot busy");
 			result[result_size - 1] = '\0';
 		}
 		return true;
@@ -171,7 +182,7 @@ bool keemash_mesh_node_on_control_command_result(const char *text, uint8_t *stat
 	if (!legacy_execute_command(text, &command)) return false;
 	if (status) {
 		*status = command.error == ESP_OK ? MESH_V2_CONTROL_STATUS_OK
-						 : MESH_V2_CONTROL_STATUS_FAILED;
+		                                  : MESH_V2_CONTROL_STATUS_FAILED;
 	}
 	if (result && result_size > 0) {
 		snprintf(result, result_size, "%s", command.result);

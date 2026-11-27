@@ -11,7 +11,6 @@
 #include "heater_controller.h"
 #include "heater_display.h"
 #include "heater_schedule.h"
-#include "legacy_root_sender.h"
 
 #define SCHEDULE_TIME_SYNC_STALE_MS 60000U
 
@@ -449,27 +448,18 @@ bool legacy_execute_command(const char *text, kheater_command_result_t *result)
 
 bool legacy_handle_command(const char *text)
 {
-	kheater_command_result_t result;
-	if (!legacy_execute_command(text, &result)) return false;
-	for (size_t i = 0; i < result.reply_count; i++) {
-		(void)legacy_send_to_root(result.replies[i]);
-	}
-	return result.error == ESP_OK;
+	/*
+	 * Heater actuator commands execute exclusively through the reliable
+	 * control result hook (keemash_mesh_node_on_control_command_result).
+	 * Returning false here is intentional: the reliable control layer must
+	 * not cache a fake success for one-way legacy text.
+	 */
+	(void)text;
+	return false;
 }
 
 void legacy_handle_text(const char *text)
 {
 	if (!text || !text[0]) return;
-	ESP_LOGI(TAG, "RX: \"%s\"", text);
-	kheater_command_result_t result;
-	if (!legacy_execute_command(text, &result)) {
-		ESP_LOGD(TAG, "unsupported command: \"%s\"", text);
-		return;
-	}
-	for (size_t i = 0; i < result.reply_count; i++) {
-		(void)legacy_send_to_root(result.replies[i]);
-	}
-	if (result.error != ESP_OK) {
-		ESP_LOGW(TAG, "command \"%s\" rejected: %s", text, result.result);
-	}
+	ESP_LOGW(TAG, "unsupported legacy text: \"%s\"", text);
 }

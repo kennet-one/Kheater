@@ -13,7 +13,6 @@ idf_component_register(
         "heater_display.c"
         "heater_status_publisher.c"
         "legacy_proto.c"
-        "legacy_root_sender.c"
     PRIV_REQUIRES
         keemash_mesh_core
         u8g2

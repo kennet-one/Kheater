@@ -10,7 +10,6 @@
 #include "keemash_mesh_node.h"
 #include "legacy_proto.h"
 #include "heater_climate.h"
-#include "legacy_root_sender.h"
 
 #define STATUS_POLL_MS 500U
 #define STATUS_HEARTBEAT_MS 15000U
@@ -55,7 +54,6 @@ static void status_task(void *arg)
 		if ((changed || heartbeat_due) && retry_ready) {
 			last_attempt_ms = now;
 			esp_err_t err = mesh_v2_node_send_event(0, token);
-			if (err != ESP_OK && legacy_send_to_root(token)) err = ESP_OK;
 			if (err == ESP_OK) {
 				snprintf(last_sent, sizeof(last_sent), "%s", token);
 				last_sent_ms = now;
@@ -98,7 +96,6 @@ static void status_task(void *arg)
 		if ((display_changed || display_heartbeat) && display_retry) {
 			last_display_attempt_ms = now;
 			esp_err_t err = mesh_v2_node_send_event(0, display_token);
-			if (err != ESP_OK && legacy_send_to_root(display_token)) err = ESP_OK;
 			if (err == ESP_OK) {
 				snprintf(last_display, sizeof(last_display), "%s", display_token);
 				last_display_sent_ms = now;
