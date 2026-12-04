@@ -222,7 +222,7 @@ menu "Kheater Configuration"
 
         config KHEATER_EXTERNAL_TEMP_FRESH_MS
             int "External zone temperature freshness timeout (ms)"
-            range 10000 30000
+            range 10000 600000
             default 30000
 
         config KHEATER_MANUAL_HEAT_LIMIT_MS

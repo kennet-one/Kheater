@@ -14,3 +14,8 @@ CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 CONFIG_KHEATER_DISPLAY_ENABLE=y
 # CONFIG_KHEATER_MESH_RELAY_ELIGIBLE is not set
 # CONFIG_SPIRAM is not set
+
+# External zone temperature hold (2026-12-04): ride through source-link
+# blips up to 10 min instead of falling back to the badly-positioned
+# internal AHT30 (~7.5C low). Keep in sync with FRESH_MS in node0.
+CONFIG_KHEATER_EXTERNAL_TEMP_FRESH_MS=600000
