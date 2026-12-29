@@ -104,8 +104,10 @@ static void begin_cooldown_locked(heater_stop_reason_t reason, uint64_t now)
 {
 	s_state.mode = s_state.auto_enabled ? HEATER_MODE_AUTO : HEATER_MODE_OFF;
 	s_state.stop_reason = reason;
-	s_state.cooldown_active = true;
-	s_state.cooldown_until_ms = now + CONFIG_KHEATER_COOLDOWN_MS;
+	if (!s_state.cooldown_active) {
+		s_state.cooldown_active = true;
+		s_state.cooldown_until_ms = now + CONFIG_KHEATER_COOLDOWN_MS;
+	}
 	s_state.manual_until_ms = 0;
 	apply_outputs_locked(true, false, false, false);
 }
@@ -114,15 +116,16 @@ static void apply_manual_locked(heater_mode_t mode, uint64_t now)
 {
 	s_state.auto_enabled = false;
 	s_state.temperature_valid = false;
-	s_state.cooldown_active = false;
-	s_state.cooldown_until_ms = 0;
 	s_state.stop_reason = HEATER_STOP_NONE;
 	s_state.mode = mode;
 
 	heater_policy_outputs_t outputs =
 		heater_policy_manual_outputs((int)mode, s_state.outputs.rotation);
-	s_state.manual_until_ms = (outputs.heat_low || outputs.heat_high)
-		? now + CONFIG_KHEATER_MANUAL_HEAT_LIMIT_MS : 0;
+	/* LOW/HIGH/MAX are one continuous manual heat run, not new timers. */
+	if (!outputs.heat_low && !outputs.heat_high)
+		s_state.manual_until_ms = 0;
+	else if (!s_state.manual_until_ms)
+		s_state.manual_until_ms = now + CONFIG_KHEATER_MANUAL_HEAT_LIMIT_MS;
 	apply_outputs_locked(outputs.fan, outputs.heat_low, outputs.heat_high,
 			     outputs.rotation);
 }
@@ -259,6 +262,17 @@ static esp_err_t save_setpoint_preferences(bool enabled, float setpoint_c)
 	return err;
 }
 
+static bool manual_expired_locked(uint64_t now)
+{
+	if (!heater_policy_deadline_reached(now, s_state.manual_until_ms)) return false;
+	s_state.manual_timeout_count++;
+	begin_cooldown_locked(HEATER_STOP_MANUAL_TIMEOUT, now);
+	if (persist_mode_locked(HEATER_MODE_OFF) != ESP_OK)
+		ESP_LOGE(TAG, "manual cutoff: failed to persist OFF");
+	ESP_LOGW(TAG, "manual heat limit reached; cooling down");
+	return true;
+}
+
 static void controller_task(void *arg)
 {
 	(void)arg;
@@ -294,17 +308,12 @@ static void controller_task(void *arg)
 			if (s_state.auto_enabled && s_state.temperature_valid &&
 			    now - s_state.temperature_ms < CONFIG_KHEATER_AUTO_TEMP_TIMEOUT_MS) {
 				evaluate_auto_locked(now);
-			} else {
+			} else if (s_state.mode != HEATER_MODE_FAN) {
 				apply_outputs_locked(false, false, false, false);
 			}
 		}
 
-		if (!s_state.auto_enabled &&
-		    heater_policy_deadline_reached(now, s_state.manual_until_ms)) {
-			s_state.manual_timeout_count++;
-			begin_cooldown_locked(HEATER_STOP_MANUAL_TIMEOUT, now);
-			ESP_LOGW(TAG, "manual heat limit reached; cooling down");
-		}
+		manual_expired_locked(now);
 		xSemaphoreGive(s_lock);
 	}
 }
@@ -379,12 +388,26 @@ esp_err_t heater_controller_set_manual(heater_mode_t mode)
 	if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(500)) != pdTRUE) {
 		return ESP_ERR_TIMEOUT;
 	}
+	manual_expired_locked(now_ms());
+	if (mode != HEATER_MODE_FAN && s_state.cooldown_active) {
+		xSemaphoreGive(s_lock);
+		return ESP_ERR_INVALID_STATE;
+	}
+	if (s_state.mode == mode) {
+		xSemaphoreGive(s_lock);
+		return ESP_OK;
+	}
 	esp_err_t persist_err = persist_mode_locked(mode);
 	if (persist_err != ESP_OK) {
 		xSemaphoreGive(s_lock);
 		return persist_err;
 	}
-	apply_manual_locked(mode, now_ms());
+	uint64_t now = now_ms();
+	if (mode != HEATER_MODE_FAN && manual_expired_locked(now)) {
+		xSemaphoreGive(s_lock);
+		return ESP_ERR_INVALID_STATE;
+	}
+	apply_manual_locked(mode, now);
 	xSemaphoreGive(s_lock);
 	return ESP_OK;
 }
@@ -396,19 +419,26 @@ esp_err_t heater_controller_set_off(void)
 	}
 	s_state.auto_enabled = false;
 	s_state.temperature_valid = false;
-	begin_cooldown_locked(HEATER_STOP_COMMAND, now_ms());
+	if (s_state.mode != HEATER_MODE_OFF || s_state.outputs.fan ||
+	    s_state.outputs.heat_low || s_state.outputs.heat_high || s_state.outputs.rotation)
+		begin_cooldown_locked(HEATER_STOP_COMMAND, now_ms());
 	/* OFF is safety-critical even if the optional NVS update fails. */
-	if (persist_mode_locked(HEATER_MODE_OFF) != ESP_OK) {
+	esp_err_t err = persist_mode_locked(HEATER_MODE_OFF);
+	if (err != ESP_OK) {
 		ESP_LOGE(TAG, "failed to persist OFF mode: %s", esp_err_to_name(s_state.last_error));
 	}
 	xSemaphoreGive(s_lock);
-	return ESP_OK;
+	return err;
 }
 
 esp_err_t heater_controller_enable_auto(void)
 {
 	if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(500)) != pdTRUE) {
 		return ESP_ERR_TIMEOUT;
+	}
+	if (s_state.auto_enabled) {
+		xSemaphoreGive(s_lock);
+		return ESP_OK;
 	}
 	esp_err_t persist_err = persist_mode_locked(HEATER_MODE_AUTO);
 	if (persist_err != ESP_OK) {
@@ -418,12 +448,14 @@ esp_err_t heater_controller_enable_auto(void)
 	s_state.auto_enabled = true;
 	s_state.auto_after_ms = now_ms();
 	s_state.temperature_valid = false;
-	s_state.cooldown_active = false;
-	s_state.cooldown_until_ms = 0;
 	s_state.manual_until_ms = 0;
 	s_state.mode = HEATER_MODE_AUTO;
-	s_state.stop_reason = HEATER_STOP_NONE;
-	apply_outputs_locked(false, false, false, false);
+	if (s_state.outputs.heat_low || s_state.outputs.heat_high) {
+		begin_cooldown_locked(HEATER_STOP_COMMAND, s_state.auto_after_ms);
+	} else if (!s_state.cooldown_active) {
+		s_state.stop_reason = HEATER_STOP_NONE;
+		apply_outputs_locked(false, false, false, false);
+	}
 	xSemaphoreGive(s_lock);
 	return ESP_OK;
 }
@@ -443,9 +475,10 @@ static esp_err_t set_setpoint(float setpoint_c, bool persist)
 		}
 	}
 	s_state.setpoint_c = setpoint_c;
-	if (s_state.auto_enabled && s_state.temperature_valid && !s_state.cooldown_active) {
-		evaluate_auto_locked(now_ms());
-	}
+	/* Only the controller tick can enable heat, after checking sample freshness. */
+	if (s_state.auto_enabled && s_state.temperature_valid && !s_state.cooldown_active &&
+	    s_state.temperature_c >= setpoint_c)
+		apply_outputs_locked(true, false, false, s_state.outputs.rotation);
 	xSemaphoreGive(s_lock);
 	return ESP_OK;
 }

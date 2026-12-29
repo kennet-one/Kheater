@@ -23,10 +23,13 @@ static uint32_t pin_mask(void)
 
 static void write_levels(const heater_output_state_t *state)
 {
+	/* Deassert unused active-low stages before switching to another stage. */
+	if (!state->heat_high) gpio_set_level(CONFIG_KHEATER_HEAT_HIGH_GPIO, 1);
+	if (!state->heat_low) gpio_set_level(CONFIG_KHEATER_HEAT_LOW_GPIO, 1);
 	gpio_set_level(CONFIG_KHEATER_FAN_GPIO, state->fan ? 1 : 0);
 	gpio_set_level(CONFIG_KHEATER_ROTATION_GPIO, state->rotation ? 1 : 0);
-	gpio_set_level(CONFIG_KHEATER_HEAT_HIGH_GPIO, state->heat_high ? 0 : 1);
-	gpio_set_level(CONFIG_KHEATER_HEAT_LOW_GPIO, state->heat_low ? 0 : 1);
+	if (state->heat_high) gpio_set_level(CONFIG_KHEATER_HEAT_HIGH_GPIO, 0);
+	if (state->heat_low) gpio_set_level(CONFIG_KHEATER_HEAT_LOW_GPIO, 0);
 }
 
 esp_err_t heater_output_init_safe(void)
@@ -62,7 +65,8 @@ esp_err_t heater_output_init_safe(void)
 
 esp_err_t heater_output_apply(const heater_output_state_t *state)
 {
-	if (!state) return ESP_ERR_INVALID_ARG;
+	if (!state || (!state->fan && (state->heat_high || state->heat_low)))
+		return ESP_ERR_INVALID_ARG;
 	portENTER_CRITICAL(&s_lock);
 	if (!s_initialized) {
 		portEXIT_CRITICAL(&s_lock);

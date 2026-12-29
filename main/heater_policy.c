@@ -47,18 +47,22 @@ heater_policy_outputs_t heater_policy_auto_protected(float target, float tempera
         next.rotation = false;
         return next;
     }
-    float difference = target - temperature;
+    /* Compare at sensor resolution, including exact hysteresis boundaries. */
+    long difference = lroundf(target * 100.0f) - lroundf(temperature * 100.0f);
+    long band = lroundf(hysteresis * 100.0f);
+    long high_threshold = lroundf(high_delta * 100.0f);
     /* Never retain heat at/above target just to satisfy a relay dwell timer. */
-    if (difference <= 0.0f) return next;
+    if (difference <= 0) return next;
     bool heating = current.heat_low || current.heat_high;
-    if (!heating && difference < hysteresis) return next;
+    if (!heating && difference < band) return next;
     bool high = current.heat_high
-        ? difference > high_delta - hysteresis
-        : difference > high_delta + hysteresis;
+        ? difference > high_threshold - band
+        : difference > high_threshold + band;
     next.heat_high = high;
     next.heat_low = !high;
     if ((next.heat_low != current.heat_low || next.heat_high != current.heat_high) &&
         (now < changed || now - changed < interval)) {
+        current.fan = true;
         return current;
     }
     return next;

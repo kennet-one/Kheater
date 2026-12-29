@@ -14,7 +14,7 @@ dependencies:
       type: idf
     version: 6.0.1
   keemash_mesh_core:
-    component_hash: a338c9827b9ca626ac79db0ff877415c951cd7035a0d0b6901a17265ce98a1c3
+    component_hash: 333ab98fb4a951265f51c2f449afb7f61588a46b4c16e3ba6af924c671a37bff
     dependencies:
     - name: idf
       version: '>=6.0.1,<6.1'
@@ -26,14 +26,14 @@ dependencies:
       git: https://github.com/kennet-one/keemash_core.git
       path: .
       type: git
-    version: 3c5442f262e5f15e9028e8d34e5d6d57d31e2419
+    version: e735f5e90e1a11f703eac1e4ce1653aac7ce5399
   livekit/nanopb:
-    component_hash: 6a1682f4de30d155d0ec14552e482875f295df75af1740f687fd88198cd19f48
+    component_hash: 21ea2d2952c9b41e3f0347067e2b3151c6c3e122724fb644a0984615e105e5a7
     dependencies: []
     source:
       registry_url: https://components.espressif.com/
       type: service
-    version: 0.4.9~2
+    version: 0.4.9~3
   u8g2:
     component_hash: c8acbc53f3b573d081434cfe0454d2a0e678834f7979364a5ee254399556cb52
     dependencies: []
@@ -45,6 +45,6 @@ dependencies:
 direct_dependencies:
 - keemash_mesh_core
 - u8g2
-manifest_hash: 10f0531a8a59244304bc5e087cb7be5440852f42b66e1622865b97ebf2e2d219
+manifest_hash: 585da6ba1a3030a3313321ccdc569a5ee96fe347a09a2420b58c1a033d71e1cf
 target: esp32
 version: 3.0.0

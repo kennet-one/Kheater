@@ -283,15 +283,22 @@ static void load_config(void)
 
 static esp_err_t apply_action(const heater_schedule_point_t *point)
 {
+	/* Do not expose a higher target to the old AUTO mode before stopping. */
+	if (point->action == HEATER_SCHEDULE_ACTION_OFF ||
+	    point->action == HEATER_SCHEDULE_ACTION_FAN) {
+		esp_err_t err = point->action == HEATER_SCHEDULE_ACTION_OFF
+			? heater_controller_set_off() : heater_controller_set_manual(HEATER_MODE_FAN);
+		if (err != ESP_OK) return err;
+	}
 	esp_err_t setpoint_err =
 		heater_controller_set_setpoint_runtime((float)point->target_x10 / 10.0f);
+	if (setpoint_err != ESP_OK) return setpoint_err;
 	esp_err_t action_err = ESP_OK;
 	switch (point->action) {
-	case HEATER_SCHEDULE_ACTION_UNCHANGED: break;
-	case HEATER_SCHEDULE_ACTION_OFF: action_err = heater_controller_set_off(); break;
+	case HEATER_SCHEDULE_ACTION_UNCHANGED:
+	case HEATER_SCHEDULE_ACTION_OFF:
+	case HEATER_SCHEDULE_ACTION_FAN: break;
 	case HEATER_SCHEDULE_ACTION_AUTO: action_err = heater_controller_enable_auto(); break;
-	case HEATER_SCHEDULE_ACTION_FAN:
-		action_err = heater_controller_set_manual(HEATER_MODE_FAN); break;
 	case HEATER_SCHEDULE_ACTION_LOW:
 		action_err = heater_controller_set_manual(HEATER_MODE_LOW); break;
 	case HEATER_SCHEDULE_ACTION_HIGH:
@@ -300,7 +307,7 @@ static esp_err_t apply_action(const heater_schedule_point_t *point)
 		action_err = heater_controller_set_manual(HEATER_MODE_MAX); break;
 	default: action_err = ESP_ERR_INVALID_ARG; break;
 	}
-	return setpoint_err != ESP_OK ? setpoint_err : action_err;
+	return action_err;
 }
 
 static void expire_stage_locked(uint32_t now)

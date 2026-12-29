@@ -5,6 +5,14 @@
 
 int main(void)
 {
+    heater_policy_outputs_t off = {0};
+    heater_policy_outputs_t stage = heater_policy_auto_protected(
+        26.3f, 26.1f, .5f, .2f, off, 30000, 0, 30000, true);
+    assert(stage.fan && stage.heat_low && !stage.heat_high);
+    stage = heater_policy_auto_protected(26.3f, 25.6f, .5f, .2f, stage, 60000, 30000, 30000, true);
+    assert(stage.heat_low && !stage.heat_high);
+    stage = heater_policy_auto_protected(26.3f, 25, .5f, .2f, off, 100, 0, 30000, true);
+    assert(stage.fan && !stage.heat_low && !stage.heat_high);
     assert(!mesh_restart_due(80000, 0, 0, false));
     assert(!mesh_restart_due(80000, 80001, 0, false));
     assert(mesh_outage_age(80000, 80001) == 0);
