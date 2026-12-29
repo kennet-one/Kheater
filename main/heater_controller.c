@@ -264,14 +264,17 @@ static void controller_task(void *arg)
 	(void)arg;
 	for (;;) {
 		vTaskDelay(pdMS_TO_TICKS(CONTROLLER_PERIOD_MS));
-		uint64_t now = now_ms();
 		heater_climate_status_t climate;
 		heater_climate_get(&climate);
 		if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
+		uint64_t now = now_ms();
 		const climate_sample_t *sample = climate.source == CLIMATE_ZONE
 			? &climate.policy.external : &climate.policy.local;
-		bool valid = climate.source != CLIMATE_NONE &&
-			(!s_state.auto_enabled || sample->sampled_ms > s_state.auto_after_ms);
+		/* The zone can retain a reading longer than AUTO is allowed to
+		 * heat from it. Check before evaluating relays or ending cooldown. */
+		bool valid = climate.source != CLIMATE_NONE && now < sample->expires_ms &&
+			(!s_state.auto_enabled || climate_auto_usable(sample, now,
+				s_state.auto_after_ms, CONFIG_KHEATER_AUTO_TEMP_TIMEOUT_MS));
 		if (valid) {
 			s_state.temperature_valid = true;
 			s_state.temperature_c = sample->temperature / 100.0f;
@@ -294,13 +297,6 @@ static void controller_task(void *arg)
 			} else {
 				apply_outputs_locked(false, false, false, false);
 			}
-		}
-
-		if (s_state.auto_enabled && s_state.temperature_valid &&
-		    now - s_state.temperature_ms >= CONFIG_KHEATER_AUTO_TEMP_TIMEOUT_MS) {
-			s_state.temperature_valid = false;
-			begin_cooldown_locked(HEATER_STOP_TEMP_STALE, now);
-			ESP_LOGW(TAG, "AUTO temperature stale; heat disabled");
 		}
 
 		if (!s_state.auto_enabled &&

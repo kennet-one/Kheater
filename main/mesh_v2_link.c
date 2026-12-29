@@ -23,6 +23,49 @@
 static const char *TAG = "mesh_link";
 static keemash_mesh_tx_broker_t *s_tx_broker;
 
+/* esp_mesh_stop deletes both queues. Drain the broker and bounded receive
+ * before stopping, without serializing normal full-duplex traffic. */
+static portMUX_TYPE s_io_lock = portMUX_INITIALIZER_UNLOCKED;
+static unsigned s_io_active;
+static bool s_io_paused;
+
+bool mesh_io_enter(void)
+{
+	portENTER_CRITICAL(&s_io_lock);
+	bool allowed = !s_io_paused;
+	if (allowed) ++s_io_active;
+	portEXIT_CRITICAL(&s_io_lock);
+	return allowed;
+}
+
+void mesh_io_leave(void)
+{
+	portENTER_CRITICAL(&s_io_lock);
+	--s_io_active;
+	portEXIT_CRITICAL(&s_io_lock);
+}
+
+bool mesh_io_pause(void)
+{
+	TickType_t start = xTaskGetTickCount();
+	do {
+		portENTER_CRITICAL(&s_io_lock);
+		s_io_paused = true;
+		bool idle = s_io_active == 0;
+		portEXIT_CRITICAL(&s_io_lock);
+		if (idle) return true;
+		vTaskDelay(pdMS_TO_TICKS(20));
+	} while (xTaskGetTickCount() - start < pdMS_TO_TICKS(6000));
+	return false;
+}
+
+void mesh_io_resume(void)
+{
+	portENTER_CRITICAL(&s_io_lock);
+	s_io_paused = false;
+	portEXIT_CRITICAL(&s_io_lock);
+}
+
 static bool mac_is_zero(const uint8_t mac[6]);
 esp_err_t mesh_manual_reboot_schedule(uint16_t delay_ms, const char *reason);
 
@@ -50,7 +93,10 @@ static esp_err_t raw_mesh_send(void *user, const uint8_t dst[6],
 		.proto = MESH_PROTO_BIN,
 		.tos = MESH_TOS_P2P,
 	};
-	return esp_mesh_send(&dest, &data, MESH_DATA_P2P, NULL, 0);
+	if (!mesh_io_enter()) return ESP_ERR_INVALID_STATE;
+	esp_err_t err = esp_mesh_send(&dest, &data, MESH_DATA_P2P, NULL, 0);
+	mesh_io_leave();
+	return err;
 }
 
 esp_err_t mesh_v2_link_require(void)

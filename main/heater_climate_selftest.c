@@ -50,6 +50,28 @@ bool climate_selftest(void)
     CHECK(climate_configure(&p, 2, false, 0));
     CHECK(!climate_configure(&p, 1, true, 0x1234));
     CHECK(!climate_external(&p, 1, 8, 7, wall + 70000, 2200, wall + 70000, 70100, 30000));
+    CHECK(climate_configure(&p, 3, true, 0x1234));
+    CHECK(climate_external(&p, 3, 10, 1, wall, 2200, wall, 1000, 600000));
+    CHECK(climate_external(&p, 3, 10, 2, wall+5000, 2200, wall+5000, 6000, 600000));
+    /* TIME stalled while HT kept arriving: neither a future timestamp,
+     * an invalid clock nor a stale packet can erase or renew the zone. */
+    CHECK(!climate_external(&p, 3, 10, 3, wall+100000, 2400, wall+94000, 101000, 600000));
+    CHECK(!climate_external(&p, 3, 10, 4, wall+105000, 2400, 0, 106000, 600000));
+    CHECK(!climate_external(&p, 3, 10, 5, wall+110000, 2400, wall+710000, 111000, 600000));
+    CHECK(climate_select(&p, 111000) == CLIMATE_ZONE && p.confirmations == 2);
+    CHECK(p.last_epoch_ms == wall+5000 && p.generation == 2);
+    CHECK(p.external.temperature == 2200 && p.external.expires_ms == 606000);
+    CHECK(!climate_auto_usable(&p.external, 5999, 0, 300000));
+    CHECK(!climate_auto_usable(&p.external, 6000, 6000, 300000));
+    CHECK(climate_auto_usable(&p.external, 305999, 1, 300000));
+    CHECK(climate_select(&p, 306000) == CLIMATE_ZONE);
+    CHECK(!climate_auto_usable(&p.external, 306000, 1, 300000));
+    CHECK(!climate_auto_usable(&p.external, 336000, 1, 300000));
+    CHECK(climate_select(&p, 606000) == CLIMATE_NONE);
+    CHECK(climate_external(&p, 3, 10, 6, wall+610000, 2350, wall+615000, 616000, 600000));
+    CHECK(climate_select(&p, 616000) == CLIMATE_NONE && p.confirmations == 1);
+    CHECK(climate_external(&p, 3, 10, 7, wall+615000, 2360, wall+620000, 621000, 600000));
+    CHECK(climate_select(&p, 621000) == CLIMATE_ZONE);
     p = (climate_policy_t){0};
     CHECK(climate_select(&p, 0) == CLIMATE_NONE && !p.enabled);
     return true;

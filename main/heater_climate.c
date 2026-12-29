@@ -9,6 +9,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "keemash_mesh_node.h"
+#include "keemash_mesh_time.h"
 #include "sdkconfig.h"
 
 static StaticSemaphore_t s_storage;
@@ -74,6 +75,7 @@ bool heater_climate_command(const char *text, esp_err_t *error)
     unsigned rev = 0, enable = 0, session = 0, generation = 0;
     unsigned long long mac = 0, epoch = 0;
     int t = 0, n = 0;
+    const char *rejection = NULL;
     bool ok = false;
     if (sscanf(text, "HC:%8x:%1u:%12llx%n", &rev, &enable, &mac, &n) == 3 &&
         text[n] == 0 && enable <= 1) {
@@ -83,8 +85,15 @@ bool heater_climate_command(const char *text, esp_err_t *error)
         struct timeval tv;
         gettimeofday(&tv, NULL);
         uint64_t wall = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-        ok = climate_external(&s_policy, rev, session, generation, epoch, t,
-            wall, now_ms(), CONFIG_KHEATER_EXTERNAL_TEMP_FRESH_MS);
+        keemash_mesh_time_status_t clock = {0};
+        keemash_mesh_time_get_status(&clock);
+        if (!clock.synchronized || clock.last_sync_age_ms > 60000U ||
+            wall < 1700000000000ULL) rejection = "clock_stale";
+        else if (epoch > wall) rejection = "clock_behind";
+        else if (wall - epoch >= CONFIG_KHEATER_EXTERNAL_TEMP_FRESH_MS)
+            rejection = "sample_expired";
+        else ok = climate_external(&s_policy, rev, session, generation, epoch, t,
+                                    wall, now_ms(), CONFIG_KHEATER_EXTERNAL_TEMP_FRESH_MS);
     } else if (sscanf(text, "HX:%8x%n", &rev, &n) == 1 && text[n] == 0 &&
                s_policy.configured && rev == s_policy.revision) {
         s_policy.external.valid = false;
@@ -92,6 +101,16 @@ bool heater_climate_command(const char *text, esp_err_t *error)
         ok = true;
     }
     xSemaphoreGive(s_lock);
+    if (rejection) {
+        static uint64_t last_warning;
+        uint64_t now = now_ms();
+        if (!last_warning || now - last_warning >= 30000) {
+            last_warning = now;
+            ESP_LOGW("heater_climate", "zone sample ignored: %s", rejection);
+        }
+        *error = ESP_ERR_INVALID_STATE;
+        return true;
+    }
     *error = ok ? ESP_OK : ESP_ERR_INVALID_ARG;
     return true;
 }

@@ -37,6 +37,7 @@
 #include "mesh_proto.h"
 #include "mesh_time_sync.h"
 #include "mesh_v2_link.h"
+#include "mesh_recovery_policy.h"
 
 #define RX_SIZE 512
 #define MESH_BOOT_RETRY_MS 10000U
@@ -45,7 +46,6 @@
 #define ACK_FRESH_MS 30000U
 #define RECOVERY_BURST_MS 5000U
 #define RECOVERY_RECONNECT_MS 30000U
-#define RECOVERY_RESTART_MS 75000U
 #define RECOVERY_LOG_MS 15000U
 #define RECOVERY_ACTION_BACKOFF_MS 20000U
 
@@ -221,6 +221,12 @@ static esp_err_t full_mesh_restart(void)
 {
 	if (s_mesh_recovering) return ESP_ERR_INVALID_STATE;
 	s_mesh_recovering = true;
+	if (!mesh_io_pause() || keemash_mesh_ota_receiver_active() ||
+	    (s_parent_connected && mesh_v2_node_ack_fresh(ACK_FRESH_MS))) {
+		if (s_mesh_started) mesh_io_resume();
+		s_mesh_recovering = false;
+		return ESP_ERR_INVALID_STATE;
+	}
 	s_parent_connected = false;
 	s_telemetry_synced = false;
 	mesh_v2_node_on_mesh_disconnected();
@@ -228,18 +234,17 @@ static esp_err_t full_mesh_restart(void)
 	mesh_v2_node_set_root_mac(NULL);
 	mesh_log_stream_clear_tx_accepted();
 
-	esp_err_t err = esp_mesh_stop();
-	if (err == ESP_OK || err == ESP_ERR_MESH_NOT_START) {
+	esp_err_t err;
+	if (s_mesh_started) {
+		err = esp_mesh_stop();
+		if (err != ESP_OK && err != ESP_ERR_MESH_NOT_START) goto done;
 		s_mesh_started = false;
-	} else {
-		goto done;
+		vTaskDelay(pdMS_TO_TICKS(250));
 	}
-	vTaskDelay(pdMS_TO_TICKS(250));
-	err = esp_mesh_deinit();
-	if (err == ESP_OK || err == ESP_ERR_MESH_NOT_INIT) {
+	if (s_mesh_initialized) {
+		err = esp_mesh_deinit();
+		if (err != ESP_OK && err != ESP_ERR_MESH_NOT_INIT) goto done;
 		s_mesh_initialized = false;
-	} else {
-		goto done;
 	}
 	err = esp_mesh_init();
 	if (err != ESP_OK) goto done;
@@ -250,6 +255,7 @@ static esp_err_t full_mesh_restart(void)
 	if (err == ESP_OK) s_mesh_started = true;
 
 done:
+	if (s_mesh_started) mesh_io_resume();
 	s_last_recovery_err = err;
 	s_mesh_recovering = false;
 	return err;
@@ -305,15 +311,33 @@ static void mark_rollback_valid_when_healthy(void)
 static void recovery_task(void *arg)
 {
 	(void)arg;
+	uint32_t last_restart = 0;
 	for (;;) {
 		vTaskDelay(pdMS_TO_TICKS(RECOVERY_CHECK_MS));
 		uint32_t now = tick_ms();
 		mark_rollback_valid_when_healthy();
 		update_diagnostics();
 
+		bool healthy = s_mesh_started && s_parent_connected && mesh_v2_node_ack_fresh(ACK_FRESH_MS);
+		if (!healthy && mesh_restart_due(now, s_unhealthy_since_ms, last_restart,
+					       keemash_mesh_ota_receiver_active())) {
+			s_recovery_phase = RECOVERY_MESH_RESTART;
+			s_mesh_restart_count++;
+			s_last_recovery_reason = MESH_V2_RECOVERY_REASON_MESH_RESTART;
+			s_last_recovery_action_ms = now;
+			esp_err_t err = full_mesh_restart();
+			last_restart = tick_ms();
+			ESP_LOGW(TAG, "mesh recovery restart: %s", esp_err_to_name(err));
+			if (err == ESP_OK) {
+				s_unhealthy_since_ms = last_restart;
+				s_last_soft_reconnect_ms = 0;
+			}
+			continue;
+		}
+		if (!s_mesh_started) continue;
 		if (!s_parent_connected) {
 			if (s_unhealthy_since_ms == 0) s_unhealthy_since_ms = now;
-			uint32_t down_ms = now - s_unhealthy_since_ms;
+			uint32_t down_ms = mesh_outage_age(now, s_unhealthy_since_ms);
 			if (down_ms >= RECOVERY_ACTION_BACKOFF_MS &&
 			    (s_last_soft_reconnect_ms == 0 ||
 			     now - s_last_soft_reconnect_ms >= RECOVERY_ACTION_BACKOFF_MS) &&
@@ -328,23 +352,10 @@ static void recovery_task(void *arg)
 						 esp_err_to_name(err));
 				}
 			}
-			if (down_ms >= RECOVERY_RESTART_MS &&
-			    !keemash_mesh_ota_receiver_active() && !s_mesh_recovering) {
-				s_recovery_phase = RECOVERY_MESH_RESTART;
-				s_mesh_restart_count++;
-				s_last_recovery_reason = MESH_V2_RECOVERY_REASON_MESH_RESTART;
-				s_last_recovery_action_ms = now;
-				esp_err_t err = full_mesh_restart();
-				ESP_LOGW(TAG, "mesh recovery restart: %s", esp_err_to_name(err));
-				if (err == ESP_OK) {
-					s_unhealthy_since_ms = tick_ms();
-					s_last_soft_reconnect_ms = 0;
-				}
-			}
 			continue;
 		}
 
-		if (mesh_v2_node_ack_fresh(ACK_FRESH_MS)) {
+		if (healthy) {
 			if (s_recovery_phase != RECOVERY_OK) {
 				ESP_LOGI(TAG, "reliable root handshake restored");
 			}
@@ -365,7 +376,7 @@ static void recovery_task(void *arg)
 			s_unhealthy_since_ms = now;
 			s_ack_stale_count++;
 		}
-		uint32_t down_ms = now - s_unhealthy_since_ms;
+		uint32_t down_ms = mesh_outage_age(now, s_unhealthy_since_ms);
 		s_recovery_phase = RECOVERY_WAIT_ACK;
 		heater_display_set_mesh_state(true, false);
 		if (mesh_log_stream_tx_accepted_age_ms() < ACK_FRESH_MS) s_tx_without_ack_count++;
@@ -414,10 +425,17 @@ static void mesh_rx_task(void *arg)
 	int flags = 0;
 
 	while (s_running) {
+		if (!mesh_io_enter()) {
+			vTaskDelay(pdMS_TO_TICKS(50));
+			continue;
+		}
 		data.size = sizeof(rx_buffer);
-		esp_err_t err = esp_mesh_recv(&from, &data, portMAX_DELAY, &flags, NULL, 0);
+		esp_err_t err = esp_mesh_recv(&from, &data, 500, &flags, NULL, 0);
+		mesh_io_leave();
+		if (err == ESP_ERR_MESH_TIMEOUT) continue;
 		if (err != ESP_OK) {
 			if (!s_mesh_recovering) ESP_LOGW(TAG, "mesh RX failed: %s", esp_err_to_name(err));
+			vTaskDelay(pdMS_TO_TICKS(50));
 			continue;
 		}
 		if (data.size < sizeof(mesh_pkt_hdr_t)) continue;

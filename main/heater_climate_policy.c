@@ -43,8 +43,12 @@ bool climate_external(climate_policy_t *p, uint32_t rev, uint32_t session,
     /* Replays never refresh deadlines, including after a source-session change. */
     if (epoch <= p->last_epoch_ms ||
         (session == p->session && (int32_t)(gen - p->generation) <= 0)) return false;
-    if (wall < 1700000000000ULL || epoch > wall || wall - epoch >= freshness ||
-        t < -4000 || t > 8000) {
+    /* A delayed TIME frame can temporarily put wall behind the provider.
+     * Discard this HT, not the previously validated sample. Only its
+     * original monotonic deadline (or explicit revocation) controls expiry. */
+    if (wall < 1700000000000ULL || epoch > wall || wall - epoch >= freshness)
+        return false;
+    if (t < -4000 || t > 8000) {
         p->external.valid = false;
         p->confirmations = 0;
         return false;
@@ -59,6 +63,14 @@ bool climate_external(climate_policy_t *p, uint32_t rev, uint32_t session,
         .expires_ms = now + freshness - (wall - epoch) };
     if (p->confirmations < 2) ++p->confirmations;
     return true;
+}
+
+bool climate_auto_usable(const climate_sample_t *sample, uint64_t now,
+                         uint64_t enabled_at, uint32_t limit_ms)
+{
+    return sample && sample->valid && sample->sampled_ms > enabled_at &&
+        now >= sample->sampled_ms && now < sample->expires_ms &&
+        now - sample->sampled_ms < limit_ms;
 }
 
 climate_source_t climate_select(climate_policy_t *p, uint64_t now)
