@@ -85,15 +85,17 @@ bool heater_climate_command(const char *text, esp_err_t *error)
         struct timeval tv;
         gettimeofday(&tv, NULL);
         uint64_t wall = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+        const uint32_t limit_ms = climate_zone_limit_ms(
+            CONFIG_KHEATER_EXTERNAL_TEMP_FRESH_MS, CONFIG_KHEATER_AUTO_TEMP_TIMEOUT_MS);
         keemash_mesh_time_status_t clock = {0};
         keemash_mesh_time_get_status(&clock);
         if (!clock.synchronized || clock.last_sync_age_ms > 60000U ||
             wall < 1700000000000ULL) rejection = "clock_stale";
         else if (epoch > wall) rejection = "clock_behind";
-        else if (wall - epoch >= CONFIG_KHEATER_EXTERNAL_TEMP_FRESH_MS)
+        else if (wall - epoch >= limit_ms)
             rejection = "sample_expired";
         else ok = climate_external(&s_policy, rev, session, generation, epoch, t,
-                                    wall, now_ms(), CONFIG_KHEATER_EXTERNAL_TEMP_FRESH_MS);
+                                    wall, now_ms(), limit_ms);
     } else if (sscanf(text, "HX:%8x%n", &rev, &n) == 1 && text[n] == 0 &&
                s_policy.configured && rev == s_policy.revision) {
         s_policy.external.valid = false;

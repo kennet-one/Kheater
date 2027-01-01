@@ -49,6 +49,9 @@ typedef struct {
 	uint64_t cooldown_until_ms;
 	uint64_t manual_until_ms;
 	uint32_t manual_timeout_count;
+	uint32_t fan_stop_count;
+	uint64_t last_fan_stop_ms;
+	heater_stop_reason_t last_fan_stop_reason;
     uint32_t relay_interval_ms;
     uint64_t relay_changed_ms;
     bool outputs_initialized;
@@ -91,6 +94,13 @@ static void apply_outputs_locked(bool fan, bool low, bool high, bool rotation)
         s_state.outputs.rotation == rotation) return;
 	esp_err_t err = heater_output_apply(&next);
 	if (err == ESP_OK) {
+		/* Command history, not a tachometer. Keep it across AUTO recovery. */
+		if (s_state.outputs.fan && !fan) {
+			++s_state.fan_stop_count;
+			s_state.last_fan_stop_ms = now_ms();
+			s_state.last_fan_stop_reason = s_state.stop_reason == HEATER_STOP_NONE
+				? HEATER_STOP_COMMAND : s_state.stop_reason;
+		}
         if (!s_state.outputs_initialized || s_state.outputs.heat_low != low || s_state.outputs.heat_high != high)
             s_state.relay_changed_ms = now_ms();
         s_state.outputs_initialized = true;
@@ -282,10 +292,11 @@ static void controller_task(void *arg)
 		heater_climate_get(&climate);
 		if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) continue;
 		uint64_t now = now_ms();
+		/* The zone can expire between reading the snapshot and taking this lock.
+		 * Select again at the actual control tick before starting cooldown. */
+		climate.source = climate_select(&climate.policy, now);
 		const climate_sample_t *sample = climate.source == CLIMATE_ZONE
 			? &climate.policy.external : &climate.policy.local;
-		/* The zone can retain a reading longer than AUTO is allowed to
-		 * heat from it. Check before evaluating relays or ending cooldown. */
 		bool valid = climate.source != CLIMATE_NONE && now < sample->expires_ms &&
 			(!s_state.auto_enabled || climate_auto_usable(sample, now,
 				s_state.auto_after_ms, CONFIG_KHEATER_AUTO_TEMP_TIMEOUT_MS));
@@ -582,6 +593,10 @@ void heater_controller_get_status(heater_controller_status_t *status)
 	status->manual_remaining_ms =
 		s_state.manual_until_ms > now ? s_state.manual_until_ms - now : 0;
 	status->manual_timeout_count = s_state.manual_timeout_count;
+	status->fan_stop_count = s_state.fan_stop_count;
+	status->last_fan_stop_reason = s_state.last_fan_stop_reason;
+	status->last_fan_stop_age_s = s_state.fan_stop_count
+		? (uint32_t)((now - s_state.last_fan_stop_ms) / 1000ULL) : 0;
     status->relay_interval_ms = s_state.relay_interval_ms;
     uint64_t elapsed = now >= s_state.relay_changed_ms ? now - s_state.relay_changed_ms : 0;
     status->relay_hold_ms = elapsed < s_state.relay_interval_ms ? s_state.relay_interval_ms - (uint32_t)elapsed : 0;

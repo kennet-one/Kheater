@@ -3,6 +3,13 @@
 #include <stdint.h>
 
 typedef enum { CLIMATE_NONE, CLIMATE_INTERNAL, CLIMATE_ZONE } climate_source_t;
+/* Old installations can still have a ten-minute external timeout in sdkconfig. */
+#define CLIMATE_ZONE_MAX_AGE_MS 300000U
+static inline uint32_t climate_zone_limit_ms(uint32_t configured, uint32_t auto_limit)
+{
+    uint32_t limit = configured < auto_limit ? configured : auto_limit;
+    return limit < CLIMATE_ZONE_MAX_AGE_MS ? limit : CLIMATE_ZONE_MAX_AGE_MS;
+}
 typedef struct {
     bool valid;
     int32_t temperature, humidity;

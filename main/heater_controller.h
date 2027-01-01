@@ -40,6 +40,9 @@ typedef struct {
 	uint64_t cooldown_remaining_ms;
 	uint64_t manual_remaining_ms;
 	uint32_t manual_timeout_count;
+	uint32_t fan_stop_count;
+	uint32_t last_fan_stop_age_s;
+	heater_stop_reason_t last_fan_stop_reason;
     uint32_t relay_interval_ms;
     uint32_t relay_hold_ms;
 	esp_err_t last_error;

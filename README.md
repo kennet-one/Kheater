@@ -39,9 +39,17 @@ Local AHT30 is the default AUTO source. An explicitly configured zone may use
 external temperature while fresh; loss/invalidity falls back to AHT30. Two fresh
 external samples are required to switch back. If neither source is usable,
 AUTO stops heat/rotation and runs the existing cooldown. Internal/external
-freshness defaults are 10/30 seconds. Humidity never controls heating.
+freshness defaults are 10/300 seconds. The external deadline cannot exceed
+the AUTO timeout or five minutes, even with an older sdkconfig. Age includes
+transport delay. Humidity never controls heating.
 The display shows INT/ZONE and local RH; shared I2C acquisition continues even
 when the display is off. Typed SENSOR and HC1 events identify local data.
+
+The read-only `heater.status` (H6) appends `fs` (fan ON-to-OFF commands
+since boot), `fr` (last stop reason: 1 command, 2 stale temperature,
+4 manual timeout), and `fa` (seconds since that stop). Ignore fr/fa when
+fs is zero. Compare within the same boot session. These are commanded
+outputs, not measured fan speed or proof of airflow.
 
 ## Commands
 

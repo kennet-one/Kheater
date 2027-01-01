@@ -256,13 +256,16 @@ static void format_status(char *out, size_t out_size,
 
 	/* Bounded for the 128-byte reliable CONTROL result cache. */
 	snprintf(out, out_size,
-		 "H6 m=%u a=%u sp=%ld tp=%u mp=%u tv=%u t=%ld ta=%u o=%X cd=%u man=%u sr=%u tc=%u",
+		 "H6 m=%u a=%u sp=%ld tp=%u mp=%u tv=%u t=%ld ta=%u o=%X cd=%u man=%u sr=%u tc=%u"
+		 " fs=%lu fr=%u fa=%lu",
 		 (unsigned)status->mode, status->auto_enabled ? 1U : 0U,
 		 setpoint_x10, status->setpoint_persistence_enabled ? 1U : 0U,
 		 status->mode_persistence_enabled ? 1U : 0U,
 		 status->temperature_valid ? 1U : 0U, temperature_x10,
 		 (unsigned)temp_age, outputs, (unsigned)cooldown, (unsigned)manual,
-		 (unsigned)status->stop_reason, (unsigned)timeouts);
+		 (unsigned)status->stop_reason, (unsigned)timeouts,
+		 (unsigned long)status->fan_stop_count, (unsigned)status->last_fan_stop_reason,
+		 (unsigned long)status->last_fan_stop_age_s);
 }
 
 static void format_status_token_from_snapshot(
